@@ -375,31 +375,57 @@ def normalize_phone(phone: str) -> str:
     return ""
 
 
+def _unwrap_urm(record: Any) -> Any:
+    """Return the underlying UnifiedRecord when given a SanitizedRecord."""
+    if hasattr(record, 'record') and hasattr(record.record, 'fields'):
+        return record.record
+    return record
+
+
+def _supplement_from_pii_spans(urm: Any, fields: Dict[str, str]) -> None:
+    """Supplement missing identifier fields from detected PIISpan entries (for unstructured text)."""
+    spans = getattr(urm, 'pii_spans', None)
+    if not spans:
+        return
+    span_key_map = {
+        PIIType.AADHAAR: 'aadhaar',
+        PIIType.ABHA: 'abha',
+        PIIType.PAN: 'pan',
+        PIIType.PHONE: 'phone',
+        PIIType.EMAIL: 'email',
+        PIIType.UHID: 'uhid',
+        PIIType.INSURANCE: 'insurance_id',
+        PIIType.NAME: 'name',
+    }
+    for span in spans:
+        key = span_key_map.get(span.pii_type)
+        if key and key not in fields and getattr(span, 'original_text', ''):
+            text = span.original_text.strip()
+            if text and not text.startswith('['):
+                fields[key] = text
+
+
 def extract_identifier_fields(record: Any) -> Dict[str, str]:
     """Extract identifier fields from a record (UnifiedRecord or SanitizedRecord)."""
-    fields = {}
-    
-    # SanitizedRecord has transformed_fields
-    if hasattr(record, 'transformed_fields'):
-        for field_path, field_value in record.transformed_fields.items():
-            if isinstance(field_value, str):
-                fields[field_path.lower()] = field_value
-            elif isinstance(field_value, dict):
-                # For nested structures, flatten
-                for k, v in field_value.items():
-                    if isinstance(v, str):
-                        fields[f"{field_path.lower()}.{k.lower()}"] = v
-    
+    fields: Dict[str, str] = {}
+    urm = _unwrap_urm(record)
+
     # UnifiedRecord
-    if hasattr(record, 'fields'):
-        for field_path, field_value in record.fields.items():
-            if isinstance(field_value.value, str):
-                fields[field_path.lower()] = field_value.value
-    elif isinstance(record, dict):
-        for k, v in record.items():
+    if hasattr(urm, 'fields'):
+        for field_path, field_value in urm.fields.items():
+            val = getattr(field_value, 'value', field_value)
+            if isinstance(val, str):
+                fields[field_path.lower()] = val
+        _supplement_from_pii_spans(urm, fields)
+    elif isinstance(urm, dict):
+        for k, v in urm.items():
             if isinstance(v, str):
                 fields[k.lower()] = v
-    
+    elif hasattr(record, 'transformed_fields'):
+        for field_path, field_value in record.transformed_fields.items():
+            if isinstance(field_value, str) and not field_value.startswith('['):
+                fields[field_path.lower()] = field_value
+
     return fields
 
 
@@ -710,55 +736,56 @@ def compute_match_score(
     # Normalize
     if total_weight > 0:
         total_score = total_score / total_weight
-    
+
+    # Common name or relative name alone without any strong identifier match
+    # must not exceed candidate/link thresholds
+    if not id_scores:
+        total_score = min(total_score, 0.65)
+        breakdown['capped_no_strong_id'] = 1.0
+
     return total_score, breakdown
 
 
 def extract_name(record: Any) -> Optional[str]:
     """Extract patient name from record (UnifiedRecord or SanitizedRecord)."""
-    # Check SanitizedRecord transformed_fields first
-    if hasattr(record, 'transformed_fields'):
-        for field_path, field_value in record.transformed_fields.items():
+    urm = _unwrap_urm(record)
+
+    # Check UnifiedRecord fields first (original pre-redaction values)
+    if hasattr(urm, 'fields'):
+        for field_path, field_value in urm.fields.items():
             field_lower = field_path.lower()
+            if 'doctor' in field_lower or 'relative' in field_lower:
+                continue
             if any(k in field_lower for k in ['patient_name', 'patient name', 'name', 'naam']):
-                if isinstance(field_value, str):
-                    return field_value.strip()
-    
-    # Check UnifiedRecord fields
-    if hasattr(record, 'fields'):
-        for field_path, field_value in record.fields.items():
-            field_lower = field_path.lower()
-            if any(k in field_lower for k in ['patient_name', 'patient name', 'name', 'naam']):
-                if isinstance(field_value.value, str):
-                    return field_value.value.strip()
-    elif isinstance(record, dict):
-        for k, v in record.items():
+                val = getattr(field_value, 'value', field_value)
+                if isinstance(val, str) and val.strip() and not val.strip().startswith('['):
+                    return val.strip()
+        # Fallback to PIIType.NAME spans (for unstructured text)
+        for span in getattr(urm, 'pii_spans', []) or []:
+            if span.pii_type == PIIType.NAME and getattr(span, 'original_text', '').strip():
+                return span.original_text.strip()
+    elif isinstance(urm, dict):
+        for k, v in urm.items():
             if any(kw in k.lower() for kw in ['patient_name', 'patient name', 'name', 'naam']):
-                if isinstance(v, str):
+                if isinstance(v, str) and v.strip() and not v.strip().startswith('['):
                     return v.strip()
     return None
 
 
 def extract_relative_name_field(record: Any) -> Optional[str]:
     """Extract relative name from record (UnifiedRecord or SanitizedRecord)."""
-    # Check SanitizedRecord transformed_fields first
-    if hasattr(record, 'transformed_fields'):
-        for field_path, field_value in record.transformed_fields.items():
+    urm = _unwrap_urm(record)
+
+    if hasattr(urm, 'fields'):
+        for field_path, field_value in urm.fields.items():
             field_lower = field_path.lower()
             if any(k in field_lower for k in ['relative', 'relation', 'father', 'mother', 'husband', 'spouse', 's/o', 'd/o', 'w/o', 'c/o']):
-                if isinstance(field_value, str):
-                    return field_value.strip()
-    
-    # Check UnifiedRecord fields
-    if hasattr(record, 'fields'):
-        for field_path, field_value in record.fields.items():
-            field_lower = field_path.lower()
-            if any(k in field_lower for k in ['relative', 'relation', 'father', 'mother', 'husband', 'spouse', 's/o', 'd/o', 'w/o', 'c/o']):
-                if isinstance(field_value.value, str):
-                    return field_value.value.strip()
-    elif isinstance(record, dict):
-        for k, v in record.items():
+                val = getattr(field_value, 'value', field_value)
+                if isinstance(val, str) and val.strip() and not val.strip().startswith('['):
+                    return val.strip()
+    elif isinstance(urm, dict):
+        for k, v in urm.items():
             if any(kw in k.lower() for kw in ['relative', 'relation', 'father', 'mother', 'husband', 'spouse']):
-                if isinstance(v, str):
+                if isinstance(v, str) and v.strip() and not v.strip().startswith('['):
                     return v.strip()
     return None

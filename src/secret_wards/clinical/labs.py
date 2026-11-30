@@ -26,7 +26,7 @@ def _get_cached_patterns():
         from ..detection.gazetteer import get_gazetteer
         gazetteer = get_gazetteer()
         _labs_cache = {
-            'lab_names': frozenset(gazetteer.get("medical_labs")),
+            'lab_names': frozenset(x for x in gazetteer.get("medical_labs") if x and x.strip()),
             'vital_patterns': [
                 re.compile(r'\bBP\s+\d{2,3}\s*/\s*\d{2,3}\b', re.IGNORECASE),
                 re.compile(r'\bBlood\s+Pressure\s+\d{2,3}\s*/\s*\d{2,3}\b', re.IGNORECASE),
@@ -80,16 +80,15 @@ def detect_labs(record) -> List:
             ))
     
     # Vital patterns - use cached patterns
-    for med_type, patterns in cache['vital_patterns'].items():
-        for pattern in patterns:
-            for match in pattern.finditer(text):
-                spans.append(MedicalSpan(
-                    start=match.start(),
-                    end=match.end(),
-                    medical_type=med_type,
-                    confidence=0.9,
-                    original_text=match.group()
-                ))
+    for pattern in cache['vital_patterns']:
+        for match in pattern.finditer(text):
+            spans.append(MedicalSpan(
+                start=match.start(),
+                end=match.end(),
+                medical_type=MedicalType.VITAL,
+                confidence=0.9,
+                original_text=match.group()
+            ))
     
     # Unit patterns
     for med_type, pattern in cache['unit_patterns'].items():
@@ -104,14 +103,16 @@ def detect_labs(record) -> List:
     
     # Additional lab value patterns - use cached patterns
     # Lab values with numbers and units (e.g., "Hb 12.5 g/dL", "Creatinine 1.2 mg/dL")
-    for match in cache.get('lab_value_pattern', re.compile('')).finditer(text):
-        spans.append(MedicalSpan(
-            start=match.start(),
-            end=match.end(),
-            medical_type=MedicalType.LAB,
-            confidence=0.85,
-            original_text=match.group()
-        ))
+    lab_value_pattern = cache.get('lab_value_pattern')
+    if lab_value_pattern is not None:
+        for match in lab_value_pattern.finditer(text):
+            spans.append(MedicalSpan(
+                start=match.start(),
+                end=match.end(),
+                medical_type=MedicalType.LAB,
+                confidence=0.85,
+                original_text=match.group()
+            ))
     
     # Additional unit patterns - only with clear numeric values in medical context
     additional_units = [
