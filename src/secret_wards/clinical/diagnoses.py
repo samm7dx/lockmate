@@ -10,6 +10,7 @@ import re
 from typing import List
 
 from ..contracts import MedicalSpan, MedicalType
+from ..utils.logging import get_logger_adapter
 
 logger = get_logger_adapter("clinical.diagnoses")
 

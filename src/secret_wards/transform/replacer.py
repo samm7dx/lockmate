@@ -46,6 +46,35 @@ class Replacement:
     confidence: float = 0.0  # Confidence for tie-breaking
 
 
+def _resolve_overlapping_replacements(replacements: List[Replacement]) -> List[Replacement]:
+    """
+    Resolve overlapping, nested, and duplicate replacements.
+
+    Keeps disjoint replacements, preferring higher confidence and, on ties,
+    wider (longer) spans, then earlier start offsets.
+    """
+    valid = [r for r in replacements if r.end > r.start]
+    if not valid:
+        return []
+
+    # Priority: highest confidence, then longest span, then earliest start
+    prioritized = sorted(
+        valid,
+        key=lambda r: (-r.confidence, -(r.end - r.start), r.start),
+    )
+
+    accepted: List[Replacement] = []
+    for cand in prioritized:
+        overlaps = any(
+            cand.start < acc.end and acc.start < cand.end
+            for acc in accepted
+        )
+        if not overlaps:
+            accepted.append(cand)
+
+    return accepted
+
+
 def apply_replacements(
     text: str,
     replacements: List[Replacement],
@@ -54,8 +83,8 @@ def apply_replacements(
     """
     Apply replacements to text using offset maps for correct positioning.
     
-    This handles the complexity of replacing text after Unicode normalization
-    by working with the original text offsets.
+    Resolves overlapping/nested spans before mutating text from right to left
+    so that unrelated text and adjacent spans remain intact.
     
     Args:
         text: Original text (not normalized)
@@ -69,28 +98,34 @@ def apply_replacements(
     if not replacements:
         return text, offset_map or []
     
-    # Sort replacements by start offset (descending), then by confidence (descending) for tie-breaking
-    # Higher confidence replacements win for the same position
-    sorted_replacements = sorted(replacements, key=lambda r: (r.start, r.confidence), reverse=True)
+    text_len = len(text)
+    clamped = [
+        Replacement(
+            start=max(0, min(r.start, text_len)),
+            end=max(0, min(r.end, text_len)),
+            replacement=r.replacement,
+            original_text=r.original_text,
+            pii_type=r.pii_type,
+            confidence=r.confidence,
+        )
+        for r in replacements
+    ]
+    disjoint = _resolve_overlapping_replacements(clamped)
+    if not disjoint:
+        return text, offset_map or []
+
+    # Apply strictly disjoint replacements in descending start order
+    sorted_replacements = sorted(disjoint, key=lambda r: r.start, reverse=True)
     
     # Convert text to list for efficient mutation
     chars = list(text)
     
     # Apply replacements in reverse order to maintain correct indices
     for repl in sorted_replacements:
-        # Clamp to valid range
-        start = max(0, min(repl.start, len(chars)))
-        end = max(start, min(repl.end, len(chars)))
-        
-        # Replace
-        replacement_chars = list(repl.replacement)
-        chars[start:end] = replacement_chars
+        chars[repl.start:repl.end] = list(repl.replacement)
     
     transformed = "".join(chars)
     
-    # If we had an offset map, we'd need to update it
-    # For Phase 3, we return the original offset_map unchanged
-    # (full offset map updating happens in Phase 4 with normalization)
     new_offset_map = offset_map or []
     
     return transformed, new_offset_map
@@ -126,14 +161,16 @@ def create_replacements_from_spans(
     for span in pii_spans:
         norm_start = span.start
         norm_end = span.end
+        if norm_end <= norm_start:
+            continue
         
         # Map normalized offsets to original offsets using the offset_map
-        if norm_start < len(offset_map):
+        if offset_map and norm_start < len(offset_map):
             orig_start = offset_map[norm_start][0]
         else:
             orig_start = norm_start
             
-        if norm_end - 1 < len(offset_map):
+        if offset_map and (norm_end - 1) < len(offset_map):
             orig_end = offset_map[norm_end - 1][0] + 1
         else:
             orig_end = orig_start + (norm_end - norm_start)

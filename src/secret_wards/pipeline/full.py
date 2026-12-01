@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
 import logging
+import time
 
 from ..contracts import (
     InputFile, ParsedDocument, UnifiedRecord, ProcessingMetrics,
@@ -63,7 +64,7 @@ def run_pipeline(
     intake_pipeline = IntakePipeline(output_dir)
     report = FullReport()
     
-    start_time = metrics_collector._stages.get("pipeline_start", None)
+    pipeline_start = time.perf_counter()
     
     try:
         # Phase 1: Secure Intake & File Discovery + Parsing
@@ -78,9 +79,19 @@ def run_pipeline(
         
         if not parsed_documents and not quarantine_results:
             logger.warning("no_files_processed", input_dir=str(input_dir))
-            return _finalize_report(report, metrics_collector)
+            total_duration_ms = int((time.perf_counter() - pipeline_start) * 1000)
+            return _write_output(
+                parsed_documents=[],
+                sanitized_records_by_doc={},
+                quarantine_results=[],
+                output_dir=output_dir,
+                stage=None,
+                metrics_collector=metrics_collector,
+                pseudonym_map={},
+                total_duration_ms=total_duration_ms,
+            )
         
-        # Phase 2: Sanitize documents (placeholder detection + medical veto)
+        # Phase 2: Sanitize documents (detection + medical veto)
         sanitized_records_by_doc: Dict[str, List] = {}
         pseudonym_map: Dict[str, str] = {}
         
@@ -95,11 +106,6 @@ def run_pipeline(
                 )
                 sanitized_records_by_doc[file_sha256] = sanitized_records
                 logger.info("document_sanitized", file_sha256=file_sha256[:16], sanitized_records=len(sanitized_records))
-                
-                # Generate pseudonyms for linked records (placeholder for Phase 8)
-                for sr in sanitized_records:
-                    if sr.pseudonym:
-                        pseudonym_map[sr.record.record_id] = sr.pseudonym
         
         logger.info("sanitization_phase_complete", total_sanitized=sum(len(v) for v in sanitized_records_by_doc.values()))
         
@@ -112,22 +118,25 @@ def run_pipeline(
                 stage=stage,
                 metrics_collector=metrics_collector
             )
+            stage.records_linked = len(pseudonym_map)
             logger.info("linkage_phase_complete", pseudonyms_generated=len(pseudonym_map))
         
         logger.info("starting_output_phase")
         # Phase 3: Write sanitized output + generate reports
+        total_duration_ms = int((time.perf_counter() - pipeline_start) * 1000)
         with metrics_collector.stage("output_and_reports") as stage:
-            _write_output(
+            report = _write_output(
                 parsed_documents=parsed_documents,
                 sanitized_records_by_doc=sanitized_records_by_doc,
                 quarantine_results=quarantine_results,
                 output_dir=output_dir,
                 stage=stage,
                 metrics_collector=metrics_collector,
-                pseudonym_map=pseudonym_map
+                pseudonym_map=pseudonym_map,
+                total_duration_ms=total_duration_ms,
             )
         
-        return _finalize_report(report, metrics_collector)
+        return report
         
     except Exception as e:
         logger.critical("pipeline_fatal_error", error=str(e))
@@ -176,39 +185,29 @@ def _sanitize_document(
     all_pii_spans = []
     all_medical_spans = []
     
-    # Pre-load detectors to avoid re-initialization per record
-    from ..detection.names import _name_detector as name_detector
-    from ..detection.identifiers import _identifier_detector as id_detector
-    from ..detection.structured import _structured_detector as struct_detector
-    from ..clinical.drugs import _drug_detector as drug_detector
-    from ..clinical.labs import _lab_detector as lab_detector
-    from ..clinical.diagnoses import _diag_detector as diag_detector
-    from ..clinical.doctors import _doctor_detector as doctor_detector
-    from ..clinical.veto import _veto_engine as veto_engine
-    
     for record in parsed_doc.records:
         # Step 1: Unicode normalization
         normalized_text, offset_map = apply_normalization(record)
         record.normalized_text = normalized_text
         record.offset_map = offset_map
         
-        # Step 2: Detect PII - multilingual names (using cached detector)
-        name_spans = name_detector.detect(record)
+        # Step 2: Detect PII - multilingual names
+        name_spans = detect_names(record)
         
         # Step 3: Detect identifiers
-        id_spans = id_detector.detect(record)
+        id_spans = detect_identifiers(record)
         
         # Step 4: Detect structured fields PII
-        struct_spans = struct_detector.detect(record)
+        struct_spans = scan_structured_fields(record)
         
         # Extract doctor spans from structured fields for medical veto
         doctor_struct_spans = [s for s in struct_spans if s.pii_type == PIIType.DOCTOR]
         
-        # Step 5: Detect clinical expressions (using cached detectors)
-        drug_spans = drug_detector.detect(record)
-        lab_spans = lab_detector.detect(record)
-        diag_spans = diag_detector.detect(record)
-        doctor_spans = doctor_detector.detect(record)
+        # Step 5: Detect clinical expressions
+        drug_spans = detect_drugs(record)
+        lab_spans = detect_labs(record)
+        diag_spans = detect_diagnoses(record)
+        doctor_spans = detect_doctors(record)
         
         # Combine all PII spans (excluding doctor spans from structured fields)
         pii_spans = []
@@ -233,14 +232,14 @@ def _sanitize_document(
         all_pii_spans.extend(pii_spans)
         all_medical_spans.extend(medical_spans)
         
-        # Step 6: Apply medical veto (using cached veto engine)
-        filtered_spans = veto_engine.merge(pii_spans, medical_spans)
+        # Step 6: Apply medical veto
+        filtered_spans = merge_spans_with_veto(pii_spans, medical_spans)
         
         # Step 7: Apply replacements
         sanitized_record = sanitize_record(record, filtered_spans)
         
-        # Assign placeholder pseudonym
-        sanitized_record.pseudonym = f"PSN-PLACEHOLDER-{record.record_id[:8]}"
+        # Pseudonym is assigned later by patient linkage (None if unlinked)
+        sanitized_record.pseudonym = None
         
         sanitized_records.append(sanitized_record)
     
@@ -256,33 +255,35 @@ def _write_output(
     output_dir: Path,
     stage,
     metrics_collector,
-    pseudonym_map: Dict[str, str]
-) -> None:
+    pseudonym_map: Dict[str, str],
+    total_duration_ms: int = 0,
+) -> FullReport:
     """
     Write all output: sanitized files, report.json, records.jsonl
     """
     from ..output.pipeline import OutputPipeline
-    from ..contracts import FullReport
-    
+
     output_pipeline = OutputPipeline(output_dir)
-    
+
     # Write sanitized files
     output_paths = output_pipeline.write_sanitized_output(
         parsed_docs=parsed_documents,
         sanitized_records_by_doc=sanitized_records_by_doc,
         pseudonym_map=pseudonym_map
     )
-    
+
+    peak_memory_mb = int(metrics_collector.get_totals().get("peak_memory_mb", 0))
+
     # Generate report.json and records.jsonl using the output pipeline's finalize method
-    output_pipeline.finalize_output(
+    return output_pipeline.finalize_output(
         parsed_docs=parsed_documents,
         sanitized_records_by_doc=sanitized_records_by_doc,
         quarantine_results=quarantine_results,
         output_paths=output_paths,
         pseudonym_map=pseudonym_map,
         metrics_collector=metrics_collector,
-        total_duration_ms=0,
-        peak_memory_mb=0
+        total_duration_ms=total_duration_ms,
+        peak_memory_mb=peak_memory_mb,
     )
 
 

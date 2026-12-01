@@ -10,13 +10,31 @@ echo LOCKMATE - Healthcare Privacy Dashboard
 echo ==========================================
 echo.
 
-REM Check for RAKSHA_SECRET
+REM Require RAKSHA_SECRET (32+ bytes, base64 or hex)
 if "%RAKSHA_SECRET%"=="" (
-    echo WARNING: RAKSHA_SECRET environment variable not set!
-    echo Using default practice secret for demo...
-    set RAKSHA_SECRET=cHJhY3RpY2U=  REM base64 for "practice"
-    echo RAKSHA_SECRET=%RAKSHA_SECRET%
-    echo.
+    echo ERROR: RAKSHA_SECRET environment variable is not set!
+    echo Set a base64 or hex secret of at least 32 bytes before launching.
+    echo Example ^(PowerShell^):
+    echo   $bytes = New-Object byte[] 32
+    echo   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create^(^)
+    echo   $rng.GetBytes^($bytes^)
+    echo   $env:RAKSHA_SECRET = [Convert]::ToBase64String^($bytes^)
+    echo   $rng.Dispose^(^)
+    echo   [Array]::Clear^($bytes, 0, $bytes.Length^)
+    exit /b 1
+)
+
+REM Prefer project .venv Python when available
+set "PYTHON_EXE=python"
+if exist "%PROJECT_ROOT%.venv\Scripts\python.exe" (
+    set "PYTHON_EXE=%PROJECT_ROOT%.venv\Scripts\python.exe"
+)
+
+REM Ensure src package directory is importable
+if defined PYTHONPATH (
+    set "PYTHONPATH=%PROJECT_ROOT%src;%PYTHONPATH%"
+) else (
+    set "PYTHONPATH=%PROJECT_ROOT%src"
 )
 
 REM Create frontend_runs directory
@@ -29,20 +47,13 @@ echo Press Ctrl+C in each window to stop.
 echo.
 
 REM Start backend in new window
-start "LOCKMATE Backend" cmd /k "
-    cd /d %PROJECT_ROOT%
-    set RAKSHA_SECRET=%RAKSHA_SECRET%
-    python -m uvicorn secret_wards.api.server:app --host 127.0.0.1 --port 8000 --reload
-"
+start "LOCKMATE Backend" cmd /k "cd /d "%PROJECT_ROOT%" && "%PYTHON_EXE%" -m uvicorn secret_wards.api.server:app --host 127.0.0.1 --port 8000 --reload"
 
 REM Wait a moment for backend to start
 timeout /t 3 >nul
 
 REM Start frontend in new window
-start "LOCKMATE Frontend" cmd /k "
-    cd /d %PROJECT_ROOT%\lockmate-frontend
-    npm run dev
-"
+start "LOCKMATE Frontend" cmd /k "cd /d %PROJECT_ROOT%\lockmate-frontend && npm run dev -- --host 127.0.0.1"
 
 echo Both services starting...
 echo Backend:  http://127.0.0.1:8000

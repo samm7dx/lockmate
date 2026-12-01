@@ -158,8 +158,17 @@ def cluster_records(
         id_b = _get_record_id(record_b)
         idx_a = id_to_idx[id_a]
         idx_b = id_to_idx[id_b]
-        
-        if score >= config.min_candidate_score:
+
+        has_strong_match = any(
+            k in breakdown for k in ('aadhaar', 'abha', 'pan', 'phone', 'email', 'uhid', 'mrn', 'insurance_id')
+        )
+        has_conflict = check_strong_id_conflict(record_a, record_b) is not None
+
+        if (
+            score >= config.min_link_score
+            and not has_conflict
+            and (not config.require_strong_id_for_high_confidence or has_strong_match)
+        ):
             edges.append((idx_a, idx_b, score, breakdown))
             uf.union(idx_a, idx_b)
         else:
@@ -178,10 +187,12 @@ def cluster_records(
         component_records = [record_map[record_ids[idx]] for idx in member_indices]
         if component_records:
             cluster_id = str(uuid.uuid4())[:8]
+            canon = derive_canonical_identity(component_records)
             cluster = PatientCluster(
                 cluster_id=cluster_id,
                 records=component_records,
-                canonical_identity=derive_canonical_identity(component_records),
+                canonical_identity=canon,
+                is_confident=bool(canon) and check_cluster_confidence(component_records),
             )
             clusters.append(cluster)
     
@@ -618,60 +629,19 @@ def derive_canonical_identity(records: List[Any]) -> str:
     if all_names:
         parts.append(f"NAME:{sorted(all_names)[0]}")
     
-    return "|".join(parts) if parts else str(uuid.uuid4())
+    return "|".join(parts) if parts else ""
 
 
 def extract_identifier_fields(record: Any) -> Dict[str, str]:
     """Extract identifier fields from a record (UnifiedRecord or SanitizedRecord)."""
-    fields = {}
-    
-    # SanitizedRecord has transformed_fields
-    if hasattr(record, 'transformed_fields'):
-        for field_path, field_value in record.transformed_fields.items():
-            if isinstance(field_value, str):
-                fields[field_path.lower()] = field_value
-            elif isinstance(field_value, dict):
-                # For nested structures, flatten
-                for k, v in field_value.items():
-                    if isinstance(v, str):
-                        fields[f"{field_path.lower()}.{k.lower()}"] = v
-    
-    # UnifiedRecord has fields
-    if hasattr(record, 'fields'):
-        for field_path, field_value in record.fields.items():
-            if isinstance(field_value.value, str):
-                fields[field_path.lower()] = field_value.value
-    elif isinstance(record, dict):
-        for k, v in record.items():
-            if isinstance(v, str):
-                fields[k.lower()] = v
-    
-    return fields
+    from .matching import extract_identifier_fields as _matching_extract
+    return _matching_extract(record)
 
 
 def extract_name(record: Any) -> Optional[str]:
     """Extract patient name from record (UnifiedRecord or SanitizedRecord)."""
-    # Check SanitizedRecord transformed_fields first
-    if hasattr(record, 'transformed_fields'):
-        for field_path, field_value in record.transformed_fields.items():
-            field_lower = field_path.lower()
-            if any(k in field_lower for k in ['patient_name', 'patient name', 'name', 'naam']):
-                if isinstance(field_value, str):
-                    return field_value.strip()
-    
-    # Check UnifiedRecord fields
-    if hasattr(record, 'fields'):
-        for field_path, field_value in record.fields.items():
-            field_lower = field_path.lower()
-            if any(k in field_lower for k in ['patient_name', 'patient name', 'name', 'naam']):
-                if isinstance(field_value.value, str):
-                    return field_value.value.strip()
-    elif isinstance(record, dict):
-        for k, v in record.items():
-            if any(kw in k.lower() for kw in ['patient_name', 'patient name', 'name', 'naam']):
-                if isinstance(v, str):
-                    return v.strip()
-    return None
+    from .matching import extract_name as _matching_extract_name
+    return _matching_extract_name(record)
 
 
 def extract_name_from_fields(fields: Dict[str, str]) -> Optional[str]:
